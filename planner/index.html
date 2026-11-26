@@ -83,7 +83,7 @@ const todayIso = (() => { const d = new Date(); return d.getFullYear() + '-' + S
 const TODAY = IDX[todayIso] ?? -1;
 
 let state = {};
-try { const v0 = localStorage.getItem('novella_planner_view'); if (v0) state.view = v0 === 'tl' ? 'ov' : v0; state.railWide = localStorage.getItem('novella_planner_rail') === '1'; const z0 = localStorage.getItem('novella_planner_zoom'); if (z0) state.zoom = Number(z0) || 0; } catch (e) {}
+try { const v0 = localStorage.getItem('novella_planner_view'); if (v0) state.view = v0 === 'tl' ? 'ov' : v0; state.railWide = localStorage.getItem('novella_planner_rail') === '1'; if (localStorage.getItem('novella_planner_actions') === '0') state.aopen = false; const z0 = localStorage.getItem('novella_planner_zoom'); if (z0) state.zoom = Number(z0) || 0; } catch (e) {}
 const H = [];
 function setState(p) { state = Object.assign({}, state, p); if (p.view) { try { localStorage.setItem('novella_planner_view', p.view); } catch (e) {} } if ('zoom' in p) { try { localStorage.setItem('novella_planner_zoom', String(p.zoom || 0)); } catch (e) {} } render(); }
 function on(fn) { H.push(fn); return 'H[' + (H.length - 1) + ']()'; }
@@ -673,15 +673,94 @@ function editBlock(x, pre) {
   if (f) { const sync = () => { const off = !f.elements.rep.value || (f.elements.scope && f.elements.scope.value === 'one'); f.elements.until.disabled = off; f.elements.until.parentNode.style.opacity = off ? .45 : 1; if (f.elements.scope) { f.elements.rep.disabled = f.elements.scope.value === 'one'; f.elements.rep.parentNode.style.opacity = f.elements.rep.disabled ? .45 : 1; } }; f.elements.rep.onchange = sync; if (f.elements.scope) f.elements.scope.onchange = sync; sync();
     if (f.elements.propScope) { const row = f.elements.propScope.parentNode, pv = () => { const ch = f.elements.prop.checked !== !!cur.prop; row.style.display = ch ? '' : 'none'; if (!ch) f.elements.propScope.value = 'one'; }; f.elements.prop.addEventListener('change', pv); pv(); } }
 }
+// ---- Actions (26 Nov, Yoni): a table of item · owner · due · status. Replaces the "Not on the calendar" queue.
+// Stored in Q (team-editable, no Apps Script change). An action = a Q item with `own` (owner).
+// {kind:'act', name, own, due:'YYYY-MM-DD', st: open|doing|blocked|done, p (optional), need (notes), done:'YYYY-MM-DD'}
+// Done items drop out of the table; "Show done" brings back the last 14 days. Anyone with the team link can edit / reassign.
+const ACT_PEOPLE = [['yoni', 'Yoni'], ['nadav', 'Nadav'], ['dorin', 'Dorin'], ['or', 'Or'], ['shimrit', 'Shimrit'], ['vladimir', 'Vladimir']];
+const ACT_NAME = Object.fromEntries(ACT_PEOPLE);
+const ACT_C = { yoni: '#2B6CB0', nadav: '#B7410E', dorin: '#2F855A', or: '#6B46C1', shimrit: '#9B2C5D', vladimir: '#4A5568' };
+const ACT_ST = [['open', 'Open'], ['doing', 'In progress'], ['blocked', 'Blocked'], ['done', 'Done']];
+const ACT_STN = Object.fromEntries(ACT_ST);
+const isAct = (x) => !!(x && x.own);
+const allActs = () => Q.map((r) => r[6]).filter(isAct);
+const actLate = (x) => x.st !== 'done' && x.due && x.due < todayIso;
+const fmtDue = (iso) => { if (!iso) return ''; const d = new Date(iso + 'T12:00:00'); return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getDay()] + ' ' + d.getDate() + ' ' + MON[d.getMonth()]; };
+const daysAgo = (iso, n) => { const d = new Date(todayIso + 'T12:00:00'); d.setDate(d.getDate() - n); return iso >= isoOf(d); };
+function actOps(x, item) {
+  const it = clean(Object.assign({ kind: 'act' }, item));
+  if (it.st === 'done' && !it.done) it.done = todayIso;
+  if (it.st !== 'done') delete it.done;
+  return [{ op: 'put', coll: 'Q', id: x.id || newId('a'), item: it, s: 'Action · ' + (ACT_NAME[it.own] || it.own) + ' · ' + it.name + (it.due ? ' · due ' + fmtDue(it.due) : '') + ' [' + (ACT_STN[it.st] || it.st) + ']' }];
+}
+function editAction(x0) {
+  const isNew = !x0, x = x0 || { name: '', own: (state.aw && state.aw.length === 1) ? state.aw[0] : '', due: '', st: 'open', p: state.sel || '' };
+  openForm(isNew ? 'New action' : 'Edit action', [
+    ['name', 'Action (concrete: what will exist when it’s done)', 'text', x.name],
+    ['own', 'Owner', 'sel', x.own, [['', '— pick —']].concat(ACT_PEOPLE)],
+    ['due', 'Due date', 'date', x.due],
+    ['st', 'Status', 'sel', x.st || 'open', ACT_ST],
+    ['p', 'Project (optional)', 'sel', x.p || '', [['', '—']].concat(PROJ_OPTS())],
+    ['need', 'Notes (optional)', 'area', x.need, 2]
+  ], (v) => {
+    if (!v.name) { alert('Write the action.'); return null; }
+    if (!v.own) { alert('Every action needs an owner.'); return null; }
+    return actOps(x, { name: v.name, own: v.own, due: v.due, st: v.st, p: v.p, need: v.need, done: v.st === 'done' ? x.done : '' });
+  }, isNew ? null : () => [{ op: 'del', coll: 'Q', id: x.id, s: 'Action deleted · ' + x.name }]);
+}
+async function setActSt(x, st) { const it = Object.assign({}, x); delete it.id; delete it.by; delete it.at; it.st = st; await syncPost(actOps(x, it)); }
+function renderActions(sel, chip) {
+  const acts = allActs(), aw = (state.aw && state.aw.length) ? state.aw : null, open = true;
+  const live = acts.filter((x) => x.st !== 'done'), late = live.filter(actLate);
+  let h = '<section id="actions" style="background:#FFFFFF;border:1px solid #E1E2DC;border-radius:12px;padding:14px 18px">';
+  h += '<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">';
+  h += '<h2 style="margin:0;font-size:17px">Actions</h2>';
+  h += '<span style="font-family:\'IBM Plex Mono\',monospace;font-size:11.5px;padding:2px 8px;border-radius:999px;background:#EEEEEA;color:#3F444A">' + live.length + ' open</span>';
+  if (late.length) h += '<span style="font-family:\'IBM Plex Mono\',monospace;font-size:11.5px;padding:2px 8px;border-radius:999px;background:#FDE3E3;color:#9B1C1C;font-weight:600">' + late.length + ' overdue</span>';
+  if (canEdit()) h += '<button onclick="' + on(() => editAction(null)) + '" style="' + chip(true, '#2B6CB0') + 'margin-left:auto">+ Add action</button>';
+  h += '</div>';
+  if (!open) return h + '</section>';
+  // owner filter
+  h += '<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:12px 0 8px">';
+  h += '<button onclick="' + on(() => setState({ aw: null })) + '" aria-pressed="' + !aw + '" style="' + chip(!aw) + 'min-height:30px;padding:0 12px">Everyone</button>';
+  ACT_PEOPLE.forEach(([k, n]) => {
+    const onp = !!aw && aw.includes(k), cnt = live.filter((x) => x.own === k).length;
+    h += '<button onclick="' + on(() => { const cur = (state.aw || []).filter((z) => z !== k); setState({ aw: onp ? cur : cur.concat([k]) }); }) + '" aria-pressed="' + onp + '" style="' + chip(onp, ACT_C[k]) + 'min-height:30px;padding:0 12px' + (cnt ? '' : ';opacity:.55') + '">' + esc(n) + ' <span style="font-family:\'IBM Plex Mono\',monospace;font-size:11px">' + cnt + '</span></button>';
+  });
+  const nDone = acts.filter((x) => x.st === 'done' && x.done && daysAgo(x.done, 14)).length;
+  h += '<button onclick="' + on(() => setState({ adone: !state.adone })) + '" aria-pressed="' + !!state.adone + '" style="' + chip(!!state.adone) + 'min-height:30px;padding:0 12px;margin-left:auto">Show done (' + nDone + ')</button>';
+  h += '</div>';
+  let rows = acts.filter((x) => (x.st !== 'done' || (state.adone && x.done && daysAgo(x.done, 14))) && (!aw || aw.includes(x.own)));
+  rows.sort((a, b2) => (a.st === 'done') - (b2.st === 'done') || ((a.due || '9') < (b2.due || '9') ? -1 : (a.due || '9') > (b2.due || '9') ? 1 : 0));
+  if (!rows.length) { h += '<div style="padding:10px 0;color:#5F6368;font-size:12.5px">' + (acts.length ? 'Nothing open for this selection.' : 'No actions yet. Add one, or give an item in the old list below an owner and a due date.') + '</div>'; return h + '</section>'; }
+  const th = 'text-align:left;font-family:\'IBM Plex Mono\',monospace;font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;color:#5F6368;font-weight:500;padding:6px 8px;border-bottom:1px solid #E1E2DC';
+  h += '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:13px"><thead><tr><th style="' + th + '">Action</th><th style="' + th + ';width:96px">Owner</th><th style="' + th + ';width:104px">Due</th><th style="' + th + ';width:130px">Status</th></tr></thead><tbody>';
+  rows.forEach((x) => {
+    const late1 = actLate(x), done = x.st === 'done', dim = sel && x.p !== sel;
+    const td = 'padding:7px 8px;border-bottom:1px solid #EEEEEA;vertical-align:top';
+    h += '<tr' + (canEdit() ? ' onclick="' + on(() => editAction(x)) + '" title="Click to edit or reassign"' : '') + ' style="' + (canEdit() ? 'cursor:pointer;' : '') + 'opacity:' + (done ? .5 : dim ? .35 : 1) + '">';
+    h += '<td style="' + td + '"><span style="display:flex;gap:8px;align-items:flex-start">' + (x.p && P[x.p] ? '<span title="' + esc(P[x.p].name) + '" style="margin-top:2px;display:flex">' + sw(x.p, 12) + '</span>' : '<span style="width:12px;flex:none"></span>') + '<span style="min-width:0"><span style="font-weight:600;' + (done ? 'text-decoration:line-through' : '') + '">' + esc(x.name) + '</span>' + (x.need ? '<span style="display:block;font-size:11.5px;color:#5F6368;line-height:1.45">' + esc(x.need) + '</span>' : '') + '</span></span></td>';
+    h += '<td style="' + td + '"><span style="display:inline-flex;align-items:center;gap:6px"><span style="width:8px;height:8px;border-radius:50%;background:' + (ACT_C[x.own] || '#999') + '"></span>' + esc(ACT_NAME[x.own] || x.own) + '</span></td>';
+    h += '<td style="' + td + ';white-space:nowrap;' + (late1 ? 'color:#9B1C1C;font-weight:600' : x.due === todayIso && !done ? 'color:#8C5A00;font-weight:600' : '') + '">' + (x.due ? esc(fmtDue(x.due)) + (late1 ? ' · late' : x.due === todayIso && !done ? ' · today' : '') : '<span style="color:#9A9EA3">no date</span>') + '</td>';
+    const sid = 'ast_' + x.id;
+    h += '<td style="' + td + '" onclick="event.stopPropagation()">' + (canEdit() ? '<select id="' + sid + '" onchange="' + on(() => { const el = document.getElementById(sid); if (el) setActSt(x, el.value); }) + '" style="font:inherit;font-size:12px;padding:3px 6px;border:1px solid #C9CBC4;border-radius:6px;background:' + (x.st === 'blocked' ? '#FDE3E3' : x.st === 'doing' ? '#E6EEF9' : x.st === 'done' ? '#E3F2E8' : '#FFFFFF') + '">' + ACT_ST.map(([v, l]) => '<option value="' + v + '"' + ((x.st || 'open') === v ? ' selected' : '') + '>' + l + '</option>').join('') + '</select>' : esc(ACT_STN[x.st] || 'Open')) + '</td>';
+    h += '</tr>';
+  });
+  h += '</tbody></table></div></section>';
+  return h;
+}
 function editQ(row) {
   const isNew = !row, x = row ? row[6] : { p: state.sel || 'team', name: '', need: '', now: '' };
   openForm(isNew ? 'Add to “Not on the calendar yet”' : 'Edit item', [
     ['name', 'Item', 'text', x.name],
     ['p', 'Project', 'sel', x.p, PROJ_OPTS()],
     ['need', 'Details / what it’s waiting on', 'area', x.need, 3],
-    ['now', 'Status tag (short, e.g. “no owner”, “waiting”)', 'text', x.now]
+    ['now', 'Status tag (short, e.g. “no owner”, “waiting”)', 'text', x.now],
+    ['own', 'Make it an action: owner', 'sel', '', [['', '— stays in the old list —']].concat(ACT_PEOPLE)],
+    ['due', 'Make it an action: due date', 'date', '']
   ], (v) => {
     if (!v.name) { alert('Give the item a name.'); return null; }
+    if (v.own) return actOps(x, { name: v.name, own: v.own, due: v.due, st: 'open', p: v.p, need: v.need });
     const item = { p: v.p, name: v.name, need: v.need, now: v.now || 'open', wt: (x.wt && x.wt !== x.now) ? x.wt : (v.now || 'open') };
     return [{ op: 'put', coll: 'Q', id: isNew ? newId('q') : x.id, item, s: P[v.p].name + ' · ' + v.name + (v.now ? ' [' + v.now + ']' : '') }];
   }, isNew ? null : () => [{ op: 'del', coll: 'Q', id: x.id, s: x.name }]);
@@ -815,7 +894,7 @@ function render() {
   h += '<div style="font-family:\'IBM Plex Mono\',monospace;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#5F6368">Novella · Modi\'in R&amp;D</div>';
   h += '<h1 style="margin:4px 0 0;font-size:26px;font-weight:700;letter-spacing:-.01em">Who is doing what, when</h1>' + syncBar() + '</div>';
   h += '<nav aria-label="Views" style="display:flex;border:1px solid #C9CBC4;border-radius:8px;overflow:hidden;background:#FFFFFF;flex:none">';
-  [['ov', 'Projects'], ['cal', 'Calendar'], ['pl', 'Platforms']].forEach(([v, l], i) => { h += '<button onclick="' + on(() => setState({ view: v })) + '" aria-pressed="' + (view === v) + '" style="' + seg(view === v, i === 0) + '">' + l + '</button>'; });
+  [['ov', 'Projects'], ['cal', 'Calendar'], ['pl', 'Platforms'], ['act', 'Actions']].forEach(([v, l], i) => { h += '<button onclick="' + on(() => setState({ view: v })) + '" aria-pressed="' + (view === v) + '" style="' + seg(view === v, i === 0) + '">' + l + '</button>'; });
   h += '</nav></header>';
   // view-specific toolbar (its own row, so the view tabs above never move)
   if (cal) {
@@ -876,7 +955,7 @@ function render() {
     });
     h += '</div>';
   }
-  h += '<div style="margin-bottom:16px;font-size:12.5px;color:#4A4F55">' + ({ ov: sel ? 'Goals, plan, phases and milestones for one project.' : 'The whole portfolio on one screen: each project in one line, on the same timeline. Click a line for its card and plan.', pl: 'What each bioreactor vessel is booked for, and how busy it is.' })[view] + '</div>';
+  h += '<div style="margin-bottom:16px;font-size:12.5px;color:#4A4F55">' + ({ ov: sel ? 'Goals, plan, phases and milestones for one project.' : 'The whole portfolio on one screen: each project in one line, on the same timeline. Click a line for its card and plan.', pl: 'What each bioreactor vessel is booked for, and how busy it is.' , act: 'Item, owner, due date. Anyone can add, edit or reassign; done items drop off after you tick them.' })[view] + '</div>';
   }
 
   // layout
@@ -909,6 +988,7 @@ function render() {
   if (!Object.keys(P).length) h += '<section style="background:#FFFFFF;border:1px solid #E1E2DC;border-radius:12px;padding:28px;text-align:center;color:#4A4F55;font-size:14px">' + (!effKey() ? 'Open the planner once with the team link (ask Yoni for it). After that this address works on its own.' : SYNC.status === 'empty' ? 'The planner sheet is empty.' : SYNC.status === 'error' ? 'Couldn’t load the plan: ' + esc(SYNC.err) : 'Loading the plan…') + '</section>';
   else if (view === 'ov') h += renderOverview(sel);
   else if (view === 'pl') h += renderPlatforms(sel);
+  else if (view === 'act') h += renderActions(sel, chip);
   else for (let zm = state.zoom || 0, w0 = zm ? Math.min(Math.max(0, NWEEKS - zm), state.wk0 == null ? CURW : state.wk0) : (state.past ? 0 : CURW), w = w0, wEnd = zm ? Math.min(NWEEKS, w0 + zm) : NWEEKS, rowH = zm === 1 ? 64 : zm === 2 ? 46 : 34; w < wEnd; w++) {
     const lo = w * 10, hi = lo + 10;
     const items = [];
@@ -980,20 +1060,25 @@ function render() {
     h += '</div></section>';
   }
 
-  if (cal) {
-  // queue
-  h += '<section style="background:#FFFFFF;border:1px solid #E1E2DC;border-radius:12px;padding:16px 18px">';
-  h += '<h2 style="margin:0;font-size:17px">' + (tech ? 'With a technician: what moves' : 'Not on the calendar yet') + '</h2>';
-  h += '<p style="margin:6px 0 10px;line-height:1.5;color:#2D3135">' + (tech ? 'The technician takes the autoclave-indicator runs and the bubble-reactor build off Nadav. Most other items still need an owner or a gate to clear, not hands.' : 'Planned work with no slot yet — gated, waiting, or without an owner.') + '</p>';
-  if (canEdit()) h += '<button onclick="' + on(() => editQ(null)) + '" style="' + chip(false) + 'margin:0 0 8px">+ Add item</button>';
-  Q.forEach((row) => {
+  if (view === 'act') {
+  // old queue (26 Nov): collapsed; each item gets an owner + due date (→ Actions), goes on the calendar, or is deleted
+  const oldQ = Q.filter((row) => !isAct(row[6]));
+  if (oldQ.length) {
+  const qo = !!state.qopen;
+  h += '<section style="background:#FFFFFF;border:1px solid #E1E2DC;border-radius:12px;padding:14px 18px">';
+  h += '<button onclick="' + on(() => setState({ qopen: !qo })) + '" aria-expanded="' + qo + '" style="border:0;background:none;padding:0;cursor:pointer;display:flex;align-items:center;gap:8px;font:inherit"><span style="font-size:12px;color:#5F6368;width:12px">' + (qo ? '▾' : '▸') + '</span><h2 style="margin:0;font-size:15px;color:#3F444A">Old list: not on the calendar (' + oldQ.length + ')</h2></button>';
+  if (qo) {
+  h += '<p style="margin:6px 0 10px;line-height:1.5;color:#2D3135">Sort each one: give it an owner and a due date (it moves to Actions), put it on the calendar, or delete it.</p>';
+  oldQ.forEach((row) => {
     const [p, name, need, now, wt] = row;
     const v = (tech ? wt : now) || '', good = v.indexOf('on calendar') === 0, red = v === 'needs Nadav' || v === 'plan cover' || v === 'clash';
     h += '<div' + (canEdit() ? ' onclick="' + on(() => editQ(row)) + '" title="click to edit"' : '') + ' style="display:grid;grid-template-columns:14px minmax(0,1fr) 130px;gap:10px;padding:8px 0;border-top:1px solid #EEEEEA;align-items:start;' + (canEdit() ? 'cursor:pointer;' : '') + 'opacity:' + (sel && p !== sel ? .3 : 1) + '"><span style="margin-top:2px;display:flex">' + sw(p, 12) + '</span>';
     h += '<span style="display:flex;flex-direction:column;gap:2px;min-width:0"><span style="font-weight:600">' + esc(name) + '</span><span style="font-size:11.5px;color:#5F6368;line-height:1.45">' + esc(need) + '</span></span>';
     h += '<span style="text-align:right;font-family:\'IBM Plex Mono\',monospace;font-size:11.5px;padding:2px 6px;border-radius:4px;justify-self:end;' + (good ? 'background:#E3F2E8;color:#1D5E36;' : red ? 'background:#FDE3E3;color:#9B1C1C;' : 'background:#EEEEEA;color:#3F444A;') + '">' + esc(v) + '</span></div>';
   });
+  }
   h += '</section>';
+  }
   }
   h += '</main></div></div>';
   document.getElementById('app').innerHTML = h;
